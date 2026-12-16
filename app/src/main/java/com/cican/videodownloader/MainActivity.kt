@@ -256,12 +256,13 @@ private fun DownloaderScreen(
                         onClick = {
                             val clean = url.trim()
                             val parsed = runCatching { Uri.parse(clean) }.getOrNull()
+                            val host = parsed?.host.orEmpty()
                             val safeUrl = parsed != null &&
                                 parsed.scheme.equals("https", ignoreCase = true) &&
-                                !parsed.host.isNullOrBlank() &&
+                                host.isNotBlank() &&
                                 parsed.userInfo.isNullOrBlank() &&
-                                !parsed.host.equals("localhost", ignoreCase = true) &&
-                                !parsed.host.endsWith(".local", ignoreCase = true)
+                                !host.equals("localhost", ignoreCase = true) &&
+                                !host.endsWith(".local", ignoreCase = true)
                             if (!safeUrl) {
                                 message = "Use a public HTTPS video link. Links containing embedded usernames or passwords are blocked."
                             } else {
