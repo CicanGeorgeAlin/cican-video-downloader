@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.cican.videodownloader"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.cican.videodownloader"
