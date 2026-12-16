@@ -1,10 +1,12 @@
 package com.cican.videodownloader
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -23,20 +25,29 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ffmpegkit_maintained.ytdlp.DownloadProgressCallback
+import dev.ffmpegkit_maintained.ytdlp.YtDlp
+import dev.ffmpegkit_maintained.ytdlp.YtDlpRequest
+import java.io.File
+import java.util.concurrent.CancellationException
+import java.util.concurrent.Future
 
 class MainActivity : ComponentActivity() {
     private var sharedText by mutableStateOf("")
+    private var activeDownload: Future<*>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,7 +57,11 @@ class MainActivity : ComponentActivity() {
                 DownloaderScreen(
                     initialUrl = sharedText,
                     onPaste = { readClipboard() },
-                    onShareTextConsumed = { sharedText = "" }
+                    onShareTextConsumed = { sharedText = "" },
+                    onDownload = { url, quality, progress, finished, failed ->
+                        startDownload(url, quality, progress, finished, failed)
+                    },
+                    onCancel = { activeDownload?.cancel(true) }
                 )
             }
         }
@@ -68,7 +83,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readClipboard(): String {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         return clipboard.primaryClip
             ?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)
@@ -76,23 +91,103 @@ class MainActivity : ComponentActivity() {
             ?.toString()
             .orEmpty()
     }
+
+    private fun startDownload(
+        url: String,
+        quality: String,
+        onProgress: (Float, Long) -> Unit,
+        onFinished: (String) -> Unit,
+        onFailed: (String) -> Unit
+    ) {
+        if (activeDownload?.isDone == false) {
+            onFailed("A download is already running.")
+            return
+        }
+
+        Thread {
+            try {
+                YtDlp.init(applicationContext)
+                val outputDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: throw IllegalStateException("App download storage is unavailable.")
+                if (!outputDir.exists()) outputDir.mkdirs()
+                val before = outputDir.listFiles()?.map { it.absolutePath }?.toSet().orEmpty()
+                val format = when (quality) {
+                    "360p" -> "best[height<=360]/best"
+                    "720p" -> "best[height<=720]/best"
+                    else -> "best"
+                }
+                val request = YtDlpRequest(url)
+                    .setOutputTemplate(File(outputDir, "%(title).160B [%(id)s].%(ext)s").absolutePath)
+                    .addOption("-f", format)
+                    .addOption("--no-playlist")
+                    .addOption("--no-warnings")
+
+                val future = YtDlp.executeAsync(request, DownloadProgressCallback { percent, eta, _ ->
+                    runOnUiThread { onProgress(percent, eta) }
+                })
+                activeDownload = future
+                val response = future.get()
+                if (!response.isSuccess) {
+                    throw IllegalStateException("yt-dlp returned exit code ${response.exitCode}. This site may block the free downloader or the link may be unavailable.")
+                }
+                val created = outputDir.listFiles()
+                    ?.filter { it.isFile && !before.contains(it.absolutePath) }
+                    ?.maxByOrNull { it.lastModified() }
+                    ?: throw IllegalStateException("Download finished, but the output file could not be located.")
+                val savedUri = copyToPublicDownloads(created)
+                runOnUiThread { onFinished("Saved to Downloads/CICAN: ${created.name}") }
+            } catch (e: CancellationException) {
+                runOnUiThread { onFailed("Download cancelled.") }
+            } catch (e: Exception) {
+                val detail = e.cause?.message ?: e.message ?: "Unknown download error."
+                runOnUiThread { onFailed(detail.take(220)) }
+            }
+        }.start()
+    }
+
+    private fun copyToPublicDownloads(source: File): Uri {
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, source.name)
+            put(MediaStore.Downloads.MIME_TYPE, "video/*")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/CICAN")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Android could not create the Downloads file.")
+        try {
+            resolver.openOutputStream(uri)?.use { output ->
+                source.inputStream().use { input -> input.copyTo(output) }
+            } ?: throw IllegalStateException("Could not write the downloaded video.")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            return uri
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+    }
 }
 
 @Composable
 private fun DownloaderScreen(
     initialUrl: String,
     onPaste: () -> String,
-    onShareTextConsumed: () -> Unit
+    onShareTextConsumed: () -> Unit,
+    onDownload: (String, String, (Float, Long) -> Unit, (String) -> Unit, (String) -> Unit) -> Unit,
+    onCancel: () -> Unit
 ) {
-    var url by androidx.compose.runtime.remember { mutableStateOf(initialUrl) }
-    var message by androidx.compose.runtime.remember {
-        mutableStateOf("Paste a public video link to get started.")
-    }
+    var url by remember { mutableStateOf(initialUrl) }
+    var quality by remember { mutableStateOf("720p") }
+    var message by remember { mutableStateOf("Paste a public video link to get started.") }
+    var progress by remember { mutableStateOf(0f) }
+    var downloading by remember { mutableStateOf(false) }
 
     androidx.compose.runtime.LaunchedEffect(initialUrl) {
         if (initialUrl.isNotBlank()) {
             url = initialUrl.trim()
-            message = "Link received. Video analysis will be added in the next build stage."
+            message = "Link received. Ready to download."
             onShareTextConsumed()
         }
     }
@@ -102,52 +197,21 @@ private fun DownloaderScreen(
     val white = Color(0xFFF7F7F7)
     val muted = Color(0xFF9A9A9A)
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = background
-    ) {
+    Surface(modifier = Modifier.fillMaxSize(), color = background) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 28.dp),
+            modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.Start
         ) {
             Spacer(Modifier.height(24.dp))
-            Text(
-                text = "CICAN",
-                color = white,
-                fontSize = 34.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 5.sp
-            )
-            Text(
-                text = "VIDEO DOWNLOADER",
-                color = muted,
-                fontSize = 12.sp,
-                letterSpacing = 3.sp
-            )
-
+            Text("CICAN", color = white, fontSize = 34.sp, fontWeight = FontWeight.Black, letterSpacing = 5.sp)
+            Text("VIDEO DOWNLOADER", color = muted, fontSize = 12.sp, letterSpacing = 3.sp)
             Spacer(Modifier.height(52.dp))
-            Text(
-                text = "Your video.\nYour device.",
-                color = white,
-                fontSize = 32.sp,
-                lineHeight = 38.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Text("Your video.\nYour device.", color = white, fontSize = 32.sp, lineHeight = 38.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Save public videos you are authorised to download.",
-                color = muted,
-                fontSize = 14.sp
-            )
-
+            Text("Save public videos you are authorised to download.", color = muted, fontSize = 14.sp)
             Spacer(Modifier.height(32.dp))
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(panel, RoundedCornerShape(18.dp))
-                    .padding(18.dp)
+                modifier = Modifier.fillMaxWidth().background(panel, RoundedCornerShape(18.dp)).padding(18.dp)
             ) {
                 Text("VIDEO LINK", color = muted, fontSize = 11.sp, letterSpacing = 2.sp)
                 Spacer(Modifier.height(14.dp))
@@ -155,67 +219,75 @@ private fun DownloaderScreen(
                     value = url,
                     onValueChange = { url = it; message = "Ready when you are." },
                     modifier = Modifier.fillMaxWidth(),
-                    textStyle = androidx.compose.ui.text.TextStyle(
-                        color = white,
-                        fontSize = 15.sp
-                    ),
+                    textStyle = TextStyle(color = white, fontSize = 15.sp),
                     minLines = 2,
                     decorationBox = { inner ->
-                        if (url.isEmpty()) {
-                            Text("Paste a video URL here…", color = Color(0xFF777777))
-                        }
+                        if (url.isEmpty()) Text("Paste a video URL here…", color = Color(0xFF777777))
                         inner()
                     }
                 )
                 Spacer(Modifier.height(18.dp))
+                Text("QUALITY", color = muted, fontSize = 11.sp, letterSpacing = 2.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("360p", "720p", "Best").forEach { option ->
+                        val selected = quality == option
+                        Button(
+                            onClick = { quality = option },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (selected) white else Color(0xFF292929),
+                                contentColor = if (selected) Color.Black else white
+                            )
+                        ) { Text(option) }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
                         onClick = {
                             val pasted = onPaste()
-                            if (pasted.isNotBlank()) {
-                                url = pasted.trim()
-                                message = "Link pasted. Ready for analysis."
-                            } else {
-                                message = "Your clipboard is empty."
-                            }
+                            if (pasted.isNotBlank()) { url = pasted.trim(); message = "Link pasted." }
+                            else message = "Your clipboard is empty."
                         },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF292929),
-                            contentColor = white
-                        )
-                    ) {
-                        Text("PASTE")
-                    }
+                        enabled = !downloading,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF292929), contentColor = white)
+                    ) { Text("PASTE") }
                     Button(
                         onClick = {
-                            message = when {
-                                url.isBlank() -> "Paste a video link first."
-                                !url.trim().startsWith("https://") &&
-                                    !url.trim().startsWith("http://") ->
-                                    "Please enter a valid web link."
-                                else ->
-                                    "The download engine is the next development stage. No download has started yet."
+                            val clean = url.trim()
+                            if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
+                                message = "Please enter a valid web link."
+                            } else {
+                                downloading = true
+                                progress = 0f
+                                message = "Preparing download…"
+                                onDownload(
+                                    clean, quality,
+                                    { pct, eta -> progress = pct; message = "Downloading ${pct.toInt()}% • ETA ${eta}s" },
+                                    { result -> downloading = false; progress = 100f; message = result },
+                                    { error -> downloading = false; message = error }
+                                )
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = white,
-                            contentColor = Color.Black
-                        )
-                    ) {
-                        Text("ANALYSE")
-                    }
+                        enabled = !downloading,
+                        colors = ButtonDefaults.buttonColors(containerColor = white, contentColor = Color.Black)
+                    ) { Text("DOWNLOAD") }
+                }
+                if (downloading) {
+                    Spacer(Modifier.height(14.dp))
+                    Text("Progress: ${progress.toInt()}%", color = white, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { onCancel(); downloading = false; message = "Cancelling download…" },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF292929), contentColor = white)
+                    ) { Text("CANCEL") }
                 }
             }
-
             Spacer(Modifier.height(18.dp))
-            Text(
-                text = message,
-                color = muted,
-                fontSize = 13.sp
-            )
+            Text(message, color = muted, fontSize = 13.sp)
             Spacer(Modifier.weight(1f))
             Text(
-                text = "FREE  •  NO ACCOUNT  •  NO SUBSCRIPTION",
+                "FREE  •  NO ACCOUNT  •  NO SUBSCRIPTION",
                 modifier = Modifier.fillMaxWidth(),
                 color = Color(0xFF777777),
                 fontSize = 10.sp,
