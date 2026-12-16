@@ -42,6 +42,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.12.1")
     implementation("androidx.core:core:1.17.0")
     implementation("androidx.core:core-ktx:1.17.0")
+    implementation("dev.ffmpegkit-maintained:yt-dlp-android:2.0.2")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.foundation:foundation")
